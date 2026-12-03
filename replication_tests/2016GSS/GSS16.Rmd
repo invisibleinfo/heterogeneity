@@ -1,0 +1,696 @@
+---
+title: "Replication of Hardy & Castonguay (2018): Social Media Use, Age, and Feeling of a Nervous Breakdown (GSS 2016)"
+output:
+  pdf_document:
+    latex_engine: xelatex
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  warning = FALSE,
+  message = FALSE,
+  echo = TRUE
+)
+```
+
+# Paper Summary
+
+1.  **Paper.** Hardy & Castonguay (2018, *Computers in Human Behavior*, 85, 282--290) use the 2016 General Social Survey (GSS) to test whether age moderates the association between the number of social networking sites (SNS) a person uses and ever having felt like "going to have a nervous breakdown" (`EVBRKDWN`).
+2.  **Design.** Three logistic regressions (N = 743 after listwise deletion): Model 1 = main effects (H1: age, H2: number of SNS); Model 2 adds SNS × Age 18--29; Model 3 adds SNS × Age 30--49. Age is split into 18--29 / 30--49 / 50+ (reference = 50+). Controls: sex, race/ethnicity, religiosity, education, income, rural, general happiness, number of bad mental-health days.
+3.  **Reported key result (H3).** Overall SNS use is positively related to the breakdown item (OR = 1.22), but the slope is *negative* for 18--29 (SNS × Age 18--29: OR = 0.58) and *positive* for 30--49 (SNS × Age 30--49: OR = 1.45) and, positive but more weakly, for 50+.
+
+# Replication Summary
+
+1.  Within the paper, most of the results are replicable, with some discrepancies that can largely be explained.
+
+2.  My major concerns are with the authors' own analyses, particularly:
+
+    -   using age as a categorical variable;
+
+    -   including the interaction terms separately in different models (i.e., age 30–49 × social media use and age 18–29 × social media use). I believe this is a model misspecification (see below);
+
+    -   drawing conclusions about group-specific effects based on the significance of the interaction terms, without testing the simple slopes. My simple slope analysis shows that some of these effects are not statistically significant.
+
+3.  The authors conclude that the effect of social media use on mental breakdown is negative for those aged 18–29, positive for those aged 30–49, and positive but weaker for those aged 50+. However, the full model, which includes both interaction terms, shows that only the interaction between social media use and the 18–29 age group is significant. This suggests that the effect for those aged 18–29 is significantly weaker than that for the 50+ group, whereas the difference between the 30–49 and 50+ groups is not significant. Furthermore, the simple slope analysis shows that **only the positive effect for the 30–49 group is statistically significant**, while the effects for the other two groups are not.
+
+4.  **Additional analysis using age as a continuous variable**[(see this section)](#sec-5.-replicating-with-continuous-age)
+
+    -   When treated as a continuous variable, age significantly moderates the relationship between social media use and mental breakdown: with each year of age, the impact of social media use on mental breakdown increases by roughly 1% （OR = 1.01\*）
+    -   Specifically, the positive association between social media use and mental breakdown is not statistically significant at mean -1sd age (28.56 years), but becomes statistically significant at the mean age (44.76 years, OR = 1.21\*) and mean +1sd age (60.97 years, OR = 1.46\*)
+
+5.  **Causal forest results**
+
+    The causal forest results are broadly consistent with my findings from the regression analyses:
+
+    -   When age is treated as a categorical variable, the estimated effect is negative but close to zero for the 18–29 group, and positive for both the 30–49 and 50+ groups. The effect appears somewhat stronger for the 30–49 group, although the differences between groups are relatively small. This is broadly consistent with the results from the full regression model and simple slope analysis using categorical age. [（see this)](#sec-4.-replicate-h3-age-specific-sns-slopes-and-figures)
+
+    -   When age is treated as a continuous variable, a similar pattern emerges. The estimated effects among younger individuals are mostly negative, but highly dispersed. Most observations are concentrated around middle age, where the effects tend to be more positive. Among individuals aged 60 and above, the effects remain positive but appear to become weaker. This partly, but not fully, align with the result using age as continues variables.
+
+# Step 1: Replicate the results of the original paper
+
+## Data Loading and Cleaning
+
+```{r lib, include=FALSE}
+library(haven)
+library(tidyverse)
+library(broom)
+library(knitr)
+library(kableExtra)
+```
+
+The data are pulled directly with code via the `gssr` package (it downloads the single-year 2016 GSS file from NORC and caches it locally as `GSS2016.rds`).
+
+```{r data}
+if (!requireNamespace("gssr", quietly = TRUE)) {
+  install.packages("gssr",
+                   repos = c("https://kjhealy.r-universe.dev",
+                             "https://cloud.r-project.org"))
+}
+library(gssr)
+
+if (file.exists("GSS2016.rds")) {
+  GSS2016 <- readRDS("GSS2016.rds")
+} else {
+  GSS2016 <- gss_get_yr(2016)
+  saveRDS(GSS2016, "GSS2016.rds")
+}
+
+gss16 <- GSS2016 %>% rename_with(tolower)
+nrow(gss16)   # full 2016 GSS (all ballots)
+```
+
+Quick check of how the four SNS items and the outcome are coded if needed:
+
+```{r check-labels}
+# lapply(gss16[c("evbrkdwn", "facebook", "twitter", "instagrm", "snapchat", "happy", "srcbelt", "attend", "hispanic")], function(x) attr(x, "labels"))
+```
+
+```{r clean}
+# 1 = Yes -> 1, anything else -> 0 (NA stays NA)
+yes01 <- function(x) as.numeric(as.numeric(x) == 1)
+
+# the paper only says "attendance to religious service ... days per year".
+# original ATTEND categories: 0 never, 1 <1/yr, 2 1-2/yr, 3 several/yr, 4 monthly,
+# 5 2-3/month, 6 nearly weekly, 7 weekly, 8 more than weekly.
+attend_days <- c(`0` = 0, `1` = 0.5, `2` = 1, `3` = 3, `4` = 12,
+                 `5` = 30, `6` = 45, `7` = 52, `8` = 104)
+
+
+dat_all <- gss16 %>%
+  transmute(
+    id,
+
+    # Outcome: ever felt going to have a nervous breakdown (1 = yes, 0 = no)
+    evbrkdwn = case_when(as.numeric(evbrkdwn) == 1 ~ 1,
+                         as.numeric(evbrkdwn) == 2 ~ 0,
+                         TRUE ~ NA_real_),
+
+    # Number of SNS used (0-4): Facebook + Twitter + Instagram + Snapchat
+    socmed = yes01(facebook) + yes01(twitter) + yes01(instagrm) + yes01(snapchat),
+
+    # Demographics
+    female  = as.numeric(as.numeric(sex) == 2),
+    age     = as.numeric(age),
+    age18_29 = as.numeric(age <= 29),
+    age30_49 = as.numeric(age >= 30 & age <= 49),
+    age50p   = as.numeric(age >= 50),
+
+    # CHECK: White = RACE 1 (incl. white Hispanics); Hispanic = HISPANIC != 1
+    white    = as.numeric(as.numeric(race) == 1),
+    hispanic = as.numeric(as.numeric(hispanic) > 1),
+
+    relig_days = unname(attend_days[as.character(as.numeric(attend))]),
+    educ     = as.numeric(educ),
+
+    # 26-point income scale ("Under $1000" ... "$170000 or over")
+    income16 = as.numeric(income16),
+
+    # CHECK: "rural" SRC beltcode = 6 (other rural)
+    rural    = as.numeric(as.numeric(srcbelt) == 6),
+
+    # Well-being controls
+    happy    = 4 - as.numeric(happy),   # 3 = very happy, 1 = not too happy
+    mntlhlth = as.numeric(mntlhlth)
+  )
+
+dat <- dat_all %>%
+  drop_na() %>%   # listwise deletion, as in the paper
+  mutate(age_grp = factor(case_when(age18_29 == 1 ~ "18-29",
+                                    age30_49 == 1 ~ "30-49",
+                                    TRUE ~ "50+"),
+                          levels = c("18-29", "30-49", "50+")))
+
+nrow(dat)   # paper: N = 743
+```
+
+The paper reports N = 743 after listwise deletion. The N here is `r nrow(dat)`.
+
+## 1. Replicate Descriptive Analysis
+
+```{r des}
+rep_desc <- tribble(
+  ~Statistic,                                  ~Replication,                    ~Paper,
+  "N",                                         nrow(dat),                       743,
+  "Ever felt nervous breakdown (% yes)",       100 * mean(dat$evbrkdwn),        37.3,
+  "Number of SNS: M",                          mean(dat$socmed),                1.48,
+  "Number of SNS: SD",                         sd(dat$socmed),                  1.32,
+  "Bad mental health days: M",                 mean(dat$mntlhlth),              3.67,
+  "Bad mental health days: SD",                sd(dat$mntlhlth),                7.04,
+  "Happiness (1-3): M",                        mean(dat$happy),                 2.12,
+  "Happiness (1-3): SD",                       sd(dat$happy),                   0.644,
+  "Female (%)",                                100 * mean(dat$female),          60,
+  "White (%)",                                 100 * mean(dat$white),           78.8,
+  "Hispanic (%)",                              100 * mean(dat$hispanic),        10.4,
+  "Rural (%)",                                 100 * mean(dat$rural),           9.2,
+  "Education (years): M",                      mean(dat$educ),                  14.48,
+  "Education (years): SD",                     sd(dat$educ),                    2.84,
+  "Income (26-pt scale): median",              median(dat$income16),            19,   # "$50000 to $59999"
+  "Religious attendance (days/yr): M",         mean(dat$relig_days),            20.22,
+  "Religious attendance (days/yr): SD",        sd(dat$relig_days),              29.18,
+  "Age: M",                                    mean(dat$age),                   44.76,
+  "Age: SD",                                   sd(dat$age),                     16.20,
+  "Age 18-29 (%)",                             100 * mean(dat$age18_29),        16.8,
+  "Age 30-49 (%)",                             100 * mean(dat$age30_49),        33.3,
+  "Age 50+ (%)",                               100 * mean(dat$age50p),          49.9
+) %>%
+  mutate(Replication = round(Replication, 2),
+         Diff = round(Replication - Paper, 2))
+
+kable(rep_desc, booktabs = TRUE,
+      caption = "Descriptive statistics: replication vs. paper (Methods section)")
+```
+
+Only two major differences:
+
+1.  **the SD of number of SNS**
+2.  **the percentage of the different age group**: the code below shows that, the original paper very likely reported the percentage based on the dataset before listwise deletion NAs (of all relevant variables).
+
+```{r}
+gss16_age <- gss16 %>%
+  mutate(age = as.numeric(age)) %>%
+  filter(!is.na(age) & age >= 18)
+
+age_summary <- gss16_age %>%
+  summarise(
+    n = n(),
+    mean_age = mean(age),
+    sd_age = sd(age)
+  )
+
+print(age_summary)
+
+age_cat_summary <- gss16_age %>%
+  mutate(
+    age_group = case_when(
+      age >= 18 & age <= 29 ~ "18-29",
+      age >= 30 & age <= 49 ~ "30-49",
+      age >= 50             ~ "50 plus"
+    )
+  ) %>%
+  count(age_group) %>%
+  mutate(
+    percent = round(n / sum(n) * 100, 1)
+  )
+
+print(age_cat_summary)
+```
+
+## 2. Replicate Table 1: Correlation Matrix
+
+```{r cor}
+star <- function(p) case_when(p < .001 ~ "***", p < .01 ~ "**", p < .05 ~ "*", TRUE ~ "")
+
+cor_df <- dat %>%
+  transmute(Female = female,
+            `Age18-29` = age18_29, `Age30-49` = age30_49, `Age50+` = age50p,
+            White = white, Hispanic = hispanic, Religiosity = relig_days,
+            Education = educ, Income = income16, Rural = rural,
+            Happy = happy, `Mental health days` = mntlhlth,
+            `Social media` = socmed, `Ever breakdown` = evbrkdwn)
+
+cor_star <- function(df) {
+  k <- ncol(df)
+  out <- matrix("", nrow = k, ncol = k,
+                dimnames = list(paste0(seq_len(k), ") ", names(df)),
+                                as.character(seq_len(k))))
+  for (i in 2:k) for (j in 1:(i - 1)) {
+    ct <- cor.test(df[[i]], df[[j]])
+    out[i, j] <- paste0(sprintf("%.2f", unname(ct$estimate)), star(ct$p.value))
+  }
+  as.data.frame(out[, -k])
+}
+
+cor_star(cor_df) %>%
+  kable(booktabs = TRUE,
+        caption = "Correlation matrix (Pearson, listwise deletion). *** p<.001, ** p<.01, * p<.05") %>%
+  kable_styling(latex_options = "scale_down", font_size = 5)
+```
+
+**Correlation matrix Result**: the correlation coefficients are identical to the paper's Table 1, but 3 pairs (income \~\~ age50+; mental health days \~\~ age50+; everbreakdown \~\~ age30-49) of p-values differ slightly (e.g., 0.10\* vs. 0.10\*\* between income and age50+), likely due to rounding.
+
+## 3. Replicate Table 2: Logistic Regressions (H1, H2)
+
+```{r models}
+covars <- "female + age18_29 + age30_49 + white + hispanic + relig_days +
+           educ + income16 + rural + happy + mntlhlth"
+
+f1 <- as.formula(paste("evbrkdwn ~", covars, "+ socmed"))
+f2 <- as.formula(paste("evbrkdwn ~", covars, "+ socmed + socmed:age18_29"))
+f3 <- as.formula(paste("evbrkdwn ~", covars, "+ socmed + socmed:age30_49"))
+
+m0 <- glm(evbrkdwn ~ socmed, family = binomial, data = dat)  # zero-order
+m1 <- glm(f1, family = binomial, data = dat)
+m2 <- glm(f2, family = binomial, data = dat)
+m3 <- glm(f3, family = binomial, data = dat)
+
+nagelkerke <- function(m) {
+  n   <- nobs(m)
+  ll1 <- as.numeric(logLik(m))
+  ll0 <- as.numeric(logLik(update(m, . ~ 1)))
+  (1 - exp((2 / n) * (ll0 - ll1))) / (1 - exp((2 / n) * ll0))
+}
+```
+
+```{r table2}
+term_labels <- c(
+  "(Intercept)"     = "Intercept",
+  "female"          = "Female",
+  "age18_29"        = "Age 18-29 (ref: 50+)",
+  "age30_49"        = "Age 30-49 (ref: 50+)",
+  "white"           = "White",
+  "hispanic"        = "Hispanic",
+  "relig_days"      = "Religiosity (days/yr)",
+  "educ"            = "Education",
+  "income16"        = "Income",
+  "rural"           = "Rural",
+  "happy"           = "Generally happy",
+  "mntlhlth"        = "Bad mental health days (past 30)",
+  "socmed"          = "Social media",
+  "age18_29:socmed" = "Social media x Age 18-29",
+  "age30_49:socmed" = "Social media x Age 30-49"
+)
+
+fmt_model <- function(m, label) {
+  tidy(m) %>%
+    transmute(term,
+              b  = sprintf("%.2f", estimate),
+              OR = ifelse(term == "(Intercept)", "-",
+                          paste0(sprintf("%.2f", exp(estimate)), star(p.value)))) %>%
+    rename_with(~ paste(label, .x), c(b, OR))
+}
+
+table2 <- list(
+  fmt_model(m1, "M1"),
+  fmt_model(m2, "M2"),
+  fmt_model(m3, "M3")
+) %>%
+  reduce(full_join, by = "term") %>%
+  mutate(
+    Variable = unname(term_labels[term]),
+    order = match(term, names(term_labels))
+  ) %>%
+  arrange(order) %>%
+  select(Variable, everything(), -term, -order) %>%
+  mutate(across(everything(), ~ replace_na(.x, "")))
+
+fit_rows <- tibble(
+  Variable = c("Nagelkerke R2", "N"),
+  `M1 b` = c(sprintf("%.2f", nagelkerke(m1)), as.character(nobs(m1))), `M1 OR` = "",
+  `M2 b` = c(sprintf("%.2f", nagelkerke(m2)), as.character(nobs(m2))), `M2 OR` = "",
+  `M3 b` = c(sprintf("%.2f", nagelkerke(m3)), as.character(nobs(m3))), `M3 OR` = ""
+)
+
+bind_rows(table2, fit_rows) %>%
+  kable(booktabs = TRUE,
+        caption = "Replication of Table 2: logistic regressions predicting EVBRKDWN") %>%
+  kable_styling(latex_options = "scale_down", font_size = 10)
+```
+
+Result: most coefficients are identical to the paper's Table 2, especially among the core interaction terms (see below), but a few differ.
+
+For instance:
+
+1.  in the paper's main text, "...*those under 50 being significantly more likely to reported feeling like they were going to have a nervous breakdown (Age 18-29:* $b = 0.56$*,* $OR =1.71$*,* $p < 0.05$*...); while in paper's Table 2 and our replication,* $OR =1.75$ ; similarly, "White" ($b = 0.78$*,* $OR =2.22$*,* $p < 0.001$)..." while $OR = 2.17$
+2.  in the paper's Table 2, Model 3, they reported Female ($b = 0.53$, $OR = 0.45^{**}$), but mathematically, $\exp(0.53) \approx 1.70$, which is result in the replicated table.
+
+```{r}
+round(exp(0.56), 2)
+round(exp(0.78), 2)
+round(exp(0.53), 2)
+```
+
+**But later I found a likely more serious conceptual problem**:
+
+model 2 and model 3 only include one interaction terms, meaning that, in model 3 for example, they assume the same slope for age18-29 and age50+, and then test whether the slope for age30-49 is different.
+
+because, model 3 (excluding controls): $\text{logit}(P(Y=1)) = \beta_0+\beta_1*Age{18-29}+\beta_2*Age{30-49} +\beta_3*SM+\beta_4 * (Age{30-49}\times SM)$
+
+Hence:
+
+| Age group | Intercept         | Slope             |
+|-----------|-------------------|-------------------|
+| 18–29     | $\beta_0+\beta_1$ | $\beta_3$         |
+| 30–49     | $\beta_0+\beta_2$ | $\beta_3+\beta_4$ |
+| 50+       | $\beta_0$         | $\beta_3$         |
+
+Zero-order effect of social media (no controls). The paper reports b = 0.26, OR = 1.30, p \< .001, Nagelkerke R² = 0.03:
+
+```{r zero}
+tidy(m0) %>%
+  filter(term == "socmed") %>%
+  transmute(b = round(estimate, 2), OR = round(exp(estimate), 2),
+            p = round(p.value, 4),
+            Nagelkerke_R2 = round(nagelkerke(m0), 2)) %>%
+  kable(booktabs = TRUE)
+```
+
+### Side-by-side comparison with the paper
+
+```{r compare}
+paper_vals <- tribble(
+  ~model, ~term,              ~b_paper, ~OR_paper,
+  "M1", "female",              0.54,    1.71,
+  "M1", "age18_29",            0.56,    1.75,
+  "M1", "age30_49",            0.72,    2.05,
+  "M1", "white",               0.78,    2.17,
+  "M1", "hispanic",            0.01,    1.01,
+  "M1", "relig_days",          0.00,    1.00,
+  "M1", "educ",               -0.02,    0.98,
+  "M1", "income16",           -0.04,    0.96,
+  "M1", "rural",              -0.02,    0.98,
+  "M1", "happy",              -0.23,    0.79,
+  "M1", "mntlhlth",            0.06,    1.06,
+  "M1", "socmed",              0.20,    1.22,
+  "M2", "age18_29",            1.65,    5.22,
+  "M2", "age30_49",            0.63,    1.88,
+  "M2", "socmed",              0.35,    1.43,
+  "M2", "age18_29:socmed",    -0.55,    0.58,
+  "M3", "age18_29",            0.80,    2.23,
+  "M3", "age30_49",            0.23,    1.26,
+  "M3", "socmed",              0.02,    1.02,
+  "M3", "age30_49:socmed",     0.37,    1.45
+)
+
+rep_all <- bind_rows(tidy(m1) %>% mutate(model = "M1"),
+                     tidy(m2) %>% mutate(model = "M2"),
+                     tidy(m3) %>% mutate(model = "M3")) %>%
+  transmute(model, term, b_rep = estimate, OR_rep = exp(estimate), p_rep = p.value)
+
+paper_vals %>%
+  left_join(rep_all, by = c("model", "term")) %>%
+  mutate(across(c(b_rep, OR_rep), ~ round(.x, 2)),
+         p_rep = round(p_rep, 3),
+         `OR diff` = round(OR_rep - OR_paper, 2)) %>%
+  kable(booktabs = TRUE,
+        caption = "Key coefficients: paper vs. replication")
+```
+
+## 4. Replicate H3: Age-specific SNS slopes and Figures {#sec-4.-replicate-h3-age-specific-sns-slopes-and-figures}
+
+Slopes of SNS use within each age group
+
+```{r slopes}
+covars_noage <- "female + white + hispanic + relig_days + educ + income16 +
+                 rural + happy + mntlhlth"
+
+slopes <- map_dfr(c("18-29", "30-49", "50+"), function(ref) {
+  d2 <- dat %>% mutate(age_grp = relevel(age_grp, ref = ref))
+  m  <- glm(as.formula(paste("evbrkdwn ~ socmed * age_grp +", covars_noage)),
+            family = binomial, data = d2)
+  tidy(m) %>%
+    filter(term == "socmed") %>%
+    transmute(`Age group` = ref, b = estimate, OR = exp(estimate),
+              SE = std.error, p = p.value)
+})
+
+slopes %>%
+  mutate(across(c(b, OR, SE), ~ round(.x, 2)), p = round(p, 3)) %>%
+  kable(booktabs = TRUE,
+        caption = "Effect of one additional SNS on the log-odds of ever feeling a nervous breakdown, by age group")
+```
+
+Paper's expectation (H3): negative for 18--29, positive for 30--49, positive but small for 50+. However, it's not supported by the p-values.
+
+**Figure 1.** Direct relationship (predicted values from Model 1 by number of SNS):
+
+```{r fig1, fig.width=6, fig.height=4}
+dat <- dat %>% mutate(pred_m1 = predict(m1, type = "response"))
+
+ggplot(dat, aes(x = socmed, y = pred_m1)) +
+  geom_point() +
+  geom_smooth(method = "lm", colour = "blue", fill = "grey70") +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(x = "Social media (number of SNS)",
+       y = "Predicted values of feeling like having a nervous breakdown") +
+  theme_bw()
+```
+
+**Figure 2.** Interactive relationship.
+
+```{r fig2, fig.width=7, fig.height=4.5}
+f4 <- as.formula(paste("evbrkdwn ~", covars,
+                       "+ socmed + socmed:age18_29 + socmed:age30_49"))
+m4 <- glm(f4, family = binomial, data = dat)
+
+dat <- dat %>% mutate(pred_m4 = predict(m4, type = "response"))
+
+ggplot(dat, aes(x = socmed, y = pred_m4, colour = age_grp, fill = age_grp)) +
+  geom_point(alpha = 0.8) +
+  geom_smooth(method = "lm", alpha = 0.2) +
+  scale_colour_manual(values = c("18-29" = "#D55E5E", "30-49" = "#4DAF4A", "50+" = "#5B6CF0"),
+                      name = "Age group") +
+  scale_fill_manual(values = c("18-29" = "#D55E5E", "30-49" = "#4DAF4A", "50+" = "#5B6CF0"),
+                    name = "Age group") +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(x = "Social media (number of SNS)",
+       y = "Predicted values of feeling like having a nervous breakdown") +
+  theme_bw()
+```
+
+```{r}
+m4 <- glm(
+  evbrkdwn ~ female + age18_29 + age30_49 +
+    white + hispanic + relig_days + educ + income16 +
+    rural + happy + mntlhlth + socmed +
+    age18_29:socmed + age30_49:socmed,
+  data = dat,
+  family = binomial(link = "logit")
+)
+```
+
+```{r}
+table2 <- list(
+  fmt_model(m1, "M1"),
+  fmt_model(m2, "M2"),
+  fmt_model(m3, "M3"),
+  fmt_model(m4, "M4")
+) %>%
+  reduce(full_join, by = "term") %>%
+  mutate(
+    Variable = unname(term_labels[term]),
+    order = match(term, names(term_labels))
+  ) %>%
+  arrange(order) %>%
+  select(Variable, everything(), -term, -order) %>%
+  mutate(across(everything(), ~ replace_na(.x, "")))
+
+fit_rows <- tibble(
+  Variable = c("Nagelkerke R2", "N"),
+  `M1 b` = c(sprintf("%.2f", nagelkerke(m1)), as.character(nobs(m1))),
+  `M1 OR` = "",
+  `M2 b` = c(sprintf("%.2f", nagelkerke(m2)), as.character(nobs(m2))),
+  `M2 OR` = "",
+  `M3 b` = c(sprintf("%.2f", nagelkerke(m3)), as.character(nobs(m3))),
+  `M3 OR` = "",
+  `M4 b` = c(sprintf("%.2f", nagelkerke(m4)), as.character(nobs(m4))),
+  `M4 OR` = ""
+)
+
+bind_rows(table2, fit_rows) %>%
+  kable(
+    booktabs = TRUE,
+    caption = "Replication of Table 2: logistic regressions predicting EVBRKDWN"
+  ) %>%
+  kable_styling(
+    latex_options = "scale_down",
+    font_size = 10
+  )
+```
+
+```{r}
+library(car)
+
+vif(m4)
+```
+
+```{r}
+dat <- dat %>%
+  mutate(
+    socmed_c = socmed - mean(socmed, na.rm = TRUE)
+  )
+
+m4_centered <- glm(
+  evbrkdwn ~ female + age18_29 + age30_49 +
+    white + hispanic + relig_days + educ + income16 +
+    rural + happy + mntlhlth + socmed_c +
+    age18_29:socmed_c + age30_49:socmed_c,
+  data = dat,
+  family = binomial(link = "logit")
+)
+
+vif(m4_centered)
+```
+
+## 5. Replicating with Continuous Age {#sec-5.-replicating-with-continuous-age}
+
+```{r}
+m5 <- glm(
+  evbrkdwn ~ female + age +
+    white + hispanic + relig_days + educ + income16 +
+    rural + happy + mntlhlth + socmed +
+    age:socmed,
+  data = dat,
+  family = binomial(link = "logit")
+)
+```
+
+```{r}
+term_labels <- c(
+  "(Intercept)" = "Intercept",
+  "female" = "Female",
+  "age18_29" = "Age 18-29 (ref: 50+)",
+  "age30_49" = "Age 30-49 (ref: 50+)",
+  "age" = "Age",
+  "white" = "White",
+  "hispanic" = "Hispanic",
+  "relig_days" = "Religiosity (days/yr)",
+  "educ" = "Education",
+  "income16" = "Income",
+  "rural" = "Rural",
+  "happy" = "Generally happy",
+  "mntlhlth" = "Bad mental health days (past 30)",
+  "socmed" = "Social media",
+  "age18_29:socmed" = "Social media x Age 18-29",
+  "age30_49:socmed" = "Social media x Age 30-49",
+  "age:socmed" = "Social media x Age"
+)
+
+table2 <- list(
+  fmt_model(m1, "M1"),
+  fmt_model(m2, "M2"),
+  fmt_model(m3, "M3"),
+  fmt_model(m4, "M4"),
+  fmt_model(m5, "M5")
+) %>%
+  reduce(full_join, by = "term") %>%
+  mutate(
+    Variable = unname(term_labels[term]),
+    order = match(term, names(term_labels))
+  ) %>%
+  arrange(order) %>%
+  select(Variable, everything(), -term, -order) %>%
+  mutate(across(everything(), ~ replace_na(.x, "")))
+```
+
+```{r}
+fit_rows <- tibble(
+  Variable = c("Nagelkerke R2", "N"),
+  `M1 b` = c(sprintf("%.2f", nagelkerke(m1)), as.character(nobs(m1))),
+  `M1 OR` = "",
+  `M2 b` = c(sprintf("%.2f", nagelkerke(m2)), as.character(nobs(m2))),
+  `M2 OR` = "",
+  `M3 b` = c(sprintf("%.2f", nagelkerke(m3)), as.character(nobs(m3))),
+  `M3 OR` = "",
+  `M4 b` = c(sprintf("%.2f", nagelkerke(m4)), as.character(nobs(m4))),
+  `M4 OR` = "",
+  `M5 b` = c(sprintf("%.2f", nagelkerke(m5)), as.character(nobs(m5))),
+  `M5 OR` = ""
+)
+
+bind_rows(table2, fit_rows) %>%
+  kable(
+    booktabs = TRUE,
+    caption = "Replication of Table 2: logistic regressions predicting EVBRKDWN"
+  ) %>%
+  kable_styling(
+    latex_options = "scale_down",
+    font_size = 7
+  )
+```
+
+```{r simple_slopes}
+
+# Calculate age values
+age_mean <- mean(dat$age, na.rm = TRUE)
+age_sd <- sd(dat$age, na.rm = TRUE)
+
+age_values <- c(
+  "Mean - 1 SD" = age_mean - age_sd,
+  "Mean" = age_mean,
+  "Mean + 1 SD" = age_mean + age_sd
+)
+
+# Extract coefficients and covariance matrix
+b <- coef(m5)
+V <- vcov(m5)
+
+# Calculate conditional slopes
+slope_table <- tibble(
+  Age = names(age_values),
+  Age_value = unname(age_values),
+  b = b["socmed"] + b["age:socmed"] * Age_value,
+  SE = sqrt(
+    V["socmed", "socmed"] +
+      Age_value^2 * V["age:socmed", "age:socmed"] +
+      2 * Age_value * V["socmed", "age:socmed"]
+  )
+) %>%
+  mutate(
+    z = b / SE,
+    p = 2 * pnorm(-abs(z)),
+    OR = exp(b),
+    CI_lower = exp(b - 1.96 * SE),
+    CI_upper = exp(b + 1.96 * SE),
+    Significance = case_when(
+      p < .001 ~ "***",
+      p < .01 ~ "**",
+      p < .05 ~ "*",
+      TRUE ~ ""
+    )
+  ) %>%
+  mutate(
+    across(
+      c(Age_value, b, SE, z, p, OR, CI_lower, CI_upper),
+      ~ round(.x, 3)
+    )
+  )
+
+# Display results
+slope_table %>%
+  select(Age, Age_value, b, SE, z, p, OR,
+         CI_lower, CI_upper, Significance) %>%
+  kable(
+    booktabs = TRUE,
+    caption = "Simple slopes of social media predicting EVBRKDWN at different ages"
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    font_size = 8
+  )
+```
+
+# Step 2 (optional): Export the analytic sample for heterogeneity analysis
+
+```{r export}
+write_csv(dat %>% select(-starts_with("pred_")), "final_gss16_743.csv")
+```
+
+```{r, eval=FALSE, echo=TRUE}
+install.packages("pak")
+pak::pak(c("invisibleinfo/heterogeneity", "shiny", "readxl", "haven"))
+
+```
+
+```{r}
+# heterogeneity::run_app()
+```
